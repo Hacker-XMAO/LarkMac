@@ -50,7 +50,7 @@ extension LarkMacTests {
         try await waitFor { !model.busy }
         XCTAssertEqual(model.pending.first?.summary, "开会")
         XCTAssertNotNil(model.pending.first?.dueAt)
-        model.more(completed: false)
+        model.loadMore()
         try await waitFor { !model.busy }
         XCTAssertEqual(model.pending.map(\.id), ["a", "b"])
         XCTAssertNil(model.morePending)
@@ -82,6 +82,84 @@ extension LarkMacTests {
         XCTAssertNil(model.error)
         model.reset()
         XCTAssertTrue(model.finished.isEmpty && model.pending.isEmpty)
+    }
+
+    @MainActor
+    func testMostRecentThreeCompletionsAcrossUnsortedPages() async throws {
+        let cli = try stub(#"""
+        case "$*" in
+          "auth status"*) echo '{"identity":"user","identities":{"user":{"scope":"task:task:read task:task:write","openId":"ou_me"}}}' ;;
+          *--complete=false*) echo '{"ok":true,"data":{"has_more":false,"items":null}}' ;;
+          *--page-token=second*)
+            echo '{"ok":true,"data":{"has_more":false,"items":[{"guid":"4","summary":"最近","completed":true,"completed_at":"2026-11-04T00:00:00Z"},{"guid":"2","summary":"重复","completed":true,"completed_at":"2026-11-02T00:00:00Z"}]}}' ;;
+          *--complete=true*)
+            echo '{"ok":true,"data":{"has_more":true,"page_token":"second","items":[{"guid":"1","summary":"最早","completed":true,"completed_at":"2026-11-01T00:00:00Z"},{"guid":"3","summary":"第二","completed":true,"completed_at":"2026-11-03T00:00:00Z"},{"guid":"2","summary":"第三","completed":true,"completed_at":"2026-11-02T00:00:00Z"}]}}' ;;
+          "task +reopen"*) echo '{"ok":true,"data":{"guid":"4","status":"todo"}}' ;;
+          *) exit 1 ;;
+        esac
+        """#)
+        let model = TaskListModel(cli: cli)
+        model.refresh()
+        try await waitFor { !model.busy }
+        model.toggleFinished()
+        XCTAssertEqual(model.finished.map(\.id), ["4", "3", "2"])
+        XCTAssertTrue(model.finished.allSatisfy(\.completed))
+        let first = try XCTUnwrap(model.finished.first)
+        model.toggle(first)
+        XCTAssertEqual(model.finished.map(\.id), ["3", "2", "1"])
+        XCTAssertNotEqual(model.pending.first?.rowID, first.rowID)
+        try await waitFor { !model.busy }
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.pending.first?.completed, false)
+    }
+
+    @MainActor
+    func testSilentReadDoesNotClearOrBlockEdits() async throws {
+        let cli = try stub(#"""
+        case "$1 $2" in
+          "auth status") exec sleep 2 ;;
+          "task +complete") echo '{"ok":true,"data":{"guid":"a","status":"done"}}' ;;
+          *) exit 1 ;;
+        esac
+        """#)
+        let model = TaskListModel(cli: cli)
+        let item = FeishuTask(guid: "a", summary: "未完成", completed: false, dueAt: nil)
+        model.preview([item, FeishuTask(guid: "b", summary: "已完成", completed: true, dueAt: nil)])
+        model.draft = "新标题"
+        model.refresh()
+        XCTAssertTrue(model.busy)
+        XCTAssertTrue(model.canCreate)
+        XCTAssertEqual(model.finished.map(\.id), ["b"])
+        model.toggleFinished()
+        XCTAssertFalse(model.showsFinished)
+        model.toggleFinished()
+        model.toggle(item)
+        XCTAssertTrue(model.pending.isEmpty)
+        XCTAssertEqual(model.finished.map(\.id), ["a", "b"])
+        XCTAssertNotEqual(model.finished.first?.rowID, item.rowID)
+        try await waitFor { !model.busy }
+        XCTAssertEqual(model.draft, "新标题")
+        XCTAssertEqual(model.finished.first?.completed, true)
+        XCTAssertNil(model.error)
+    }
+
+    @MainActor
+    func testFailedCheckRestoresOnlyThatRow() async throws {
+        let cli = try stub(#"""
+        if test "$4" = "failed"; then exit 4; fi
+        echo '{"ok":true,"data":{"guid":"ok","status":"done"}}'
+        """#)
+        let model = TaskListModel(cli: cli)
+        let items = ["failed", "ok"].map { FeishuTask(guid: $0, summary: $0, completed: false, dueAt: nil) }
+        model.preview(items)
+        for item in items { model.toggle(item) }
+        XCTAssertEqual(model.finished.count, 2)
+        XCTAssertTrue(model.finished.allSatisfy(\.completed))
+        XCTAssertTrue(model.pending.isEmpty)
+        try await waitFor { !model.busy }
+        XCTAssertEqual(model.pending, [items[0]])
+        XCTAssertEqual(model.finished.map(\.id), ["ok"])
+        XCTAssertNotNil(model.error)
     }
 
     @MainActor

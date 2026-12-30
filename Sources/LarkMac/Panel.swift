@@ -130,32 +130,21 @@ struct Panel: View {
                     Text("\(model.events.count) 项").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if model.refreshing && model.updated == nil {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button(action: model.refresh) {
-                        Image(systemName: "arrow.clockwise").frame(width: 20, height: 21)
-                    }.help(model.updated.map { "刷新日程 · 上次更新 \(model.calendar.timeLabel($0))" } ?? "刷新日程")
-                        .keyboardShortcut("r")
-                }
             }
-            .buttonStyle(.borderless)
             .padding(.horizontal, 19).padding(.vertical, 10)
 
-            if let error = model.error {
-                HStack {
-                    Text(error).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button("重试", action: model.refresh).controlSize(.small)
-                }.padding(.horizontal, 18).padding(.bottom, 12)
-            }
             if model.events.isEmpty {
-                if model.error == nil {
-                    HStack(spacing: 6) {
-                        let waiting = model.refreshing && model.entries[model.selected] == nil
-                        Image(systemName: waiting ? "calendar" : "calendar.badge.checkmark")
-                        Text(waiting ? "正在读取日程…" : "当天没有日程")
-                    }.foregroundStyle(.secondary).frame(height: 63).padding(.bottom, 12)
+                Group {
+                    if let error = model.error {
+                        Text(error).font(.callout).multilineTextAlignment(.center)
+                            .padding(.horizontal, 18)
+                    } else if model.entries[model.selected] != nil {
+                        Label("当天没有日程", systemImage: "calendar.badge.checkmark")
+                    } else {
+                        Color.clear
+                    }
                 }
+                .foregroundStyle(.secondary).frame(height: 63).padding(.bottom, 12)
             } else {
                 ScrollView {
                     VStack(spacing: 2) {

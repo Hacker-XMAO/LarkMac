@@ -28,10 +28,11 @@ enum Preview {
         try render(model, name: "calendar-dark", appearance: .darkAqua)
         model.tasks.preview([
             FeishuTask(guid: "1", summary: "整理本周产品反馈", completed: false, dueAt: date(16)),
-            FeishuTask(guid: "2", summary: "确认新版设计稿", completed: false, dueAt: date(18)),
-            FeishuTask(guid: "3", summary: "准备周会材料", completed: false, dueAt: nil),
+            FeishuTask(guid: "2", summary: "确认新版设计稿", completed: false, dueAt: nil),
             FeishuTask(guid: "4", summary: "更新项目排期", completed: true, dueAt: nil),
             FeishuTask(guid: "5", summary: "同步会议纪要", completed: true, dueAt: nil),
+            FeishuTask(guid: "6", summary: "整理设计资料", completed: true, dueAt: nil),
+            FeishuTask(guid: "7", summary: "检查交付清单", completed: true, dueAt: nil),
         ])
         model.selectTab(.tasks)
         try render(model, name: "tasks", appearance: .aqua)

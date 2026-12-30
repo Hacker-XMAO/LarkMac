@@ -24,20 +24,13 @@ struct TaskPanel: View {
                             .foregroundStyle(.secondary).monospacedDigit()
                     }
                     Spacer()
-                    if tasks.busy {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Button(action: tasks.refresh) {
-                            Image(systemName: "arrow.clockwise").frame(width: 20, height: 21)
-                        }.buttonStyle(.borderless).help("刷新任务").keyboardShortcut("r")
-                    }
                 }.padding(.horizontal, 18)
 
                 HStack(spacing: 8) {
                     Image(systemName: "plus").foregroundStyle(.secondary)
                     TextField("新建任务", text: $tasks.draft)
                         .textFieldStyle(.plain).onSubmit(tasks.create)
-                        .disabled(tasks.writing)
+                        .disabled(tasks.creating)
                     Button(action: tasks.create) {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 19))
                             .foregroundStyle(tasks.canCreate ? Color.accentColor : Color.secondary.opacity(0.45))
@@ -53,9 +46,9 @@ struct TaskPanel: View {
                         .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 18)
                 }
                 ScrollView {
-                    LazyVStack(spacing: 1) {
-                        if tasks.pending.isEmpty && tasks.error == nil {
-                            Text(tasks.updated == nil ? "正在读取任务…" : "没有未完成的任务")
+                    VStack(spacing: 1) {
+                        if tasks.pending.isEmpty && tasks.updated != nil && tasks.error == nil {
+                            Text("没有未完成的任务")
                                 .foregroundStyle(.secondary).frame(height: 76)
                         }
                         rows(tasks.pending, completed: false)
@@ -71,13 +64,13 @@ struct TaskPanel: View {
                             .frame(height: 25).contentShape(Rectangle())
                         }.buttonStyle(.plain).padding(.horizontal, 8)
                         if tasks.showsFinished {
-                            if tasks.finished.isEmpty && !tasks.busy && tasks.error == nil {
+                            if tasks.finished.isEmpty && tasks.updated != nil && tasks.error == nil {
                                 Text("暂无已完成任务").font(.callout).foregroundStyle(.secondary).padding(12)
                             }
                             rows(tasks.finished, completed: true)
                         }
                     }
-                    .padding(.horizontal, 10).disabled(tasks.busy)
+                    .padding(.horizontal, 10)
                 }.scrollBounceBehavior(.basedOnSize).frame(height: 255)
             }.padding(.top, 17).padding(.bottom, 12)
         }
@@ -85,21 +78,21 @@ struct TaskPanel: View {
 
     @ViewBuilder
     private func rows(_ items: [FeishuTask], completed: Bool) -> some View {
-        ForEach(items) { item in
+        ForEach(items, id: \.rowID) { item in
             HStack(spacing: 8) {
                 Button { tasks.toggle(item) } label: {
-                    Image(systemName: item.completed ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: completed ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 16))
-                        .foregroundStyle(item.completed ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(completed ? Color.accentColor : Color.secondary)
                         .frame(width: 23, height: 26).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).help(item.completed ? "取消完成" : "标记完成")
-                .accessibilityLabel((item.completed ? "取消完成 " : "标记完成 ") + item.summary)
+                .buttonStyle(.plain).help(completed ? "取消完成" : "标记完成")
+                .accessibilityLabel((completed ? "取消完成 " : "标记完成 ") + item.summary)
                 Text(item.summary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    .strikethrough(item.completed).foregroundStyle(item.completed ? .secondary : .primary)
+                    .strikethrough(completed).foregroundStyle(completed ? .secondary : .primary)
                     .help(item.summary)
                 Spacer(minLength: 0)
-                if let due = item.dueAt, !item.completed {
+                if let due = item.dueAt, !completed {
                     Text(due, format: .dateTime.month().day().locale(Locale(identifier: "zh_CN")))
                         .font(.caption).fixedSize()
                         .foregroundStyle(due < Calendar.local.startOfDay(for: .now)
@@ -108,8 +101,8 @@ struct TaskPanel: View {
                 }
             }.frame(minHeight: 34).padding(.horizontal, 6).padding(.vertical, 1)
         }
-        if (completed ? tasks.moreFinished : tasks.morePending) != nil {
-            Button("加载更多") { tasks.more(completed: completed) }
+        if !completed && tasks.morePending != nil {
+            Button("加载更多", action: tasks.loadMore)
                 .buttonStyle(.link).padding(.vertical, 6)
         }
     }

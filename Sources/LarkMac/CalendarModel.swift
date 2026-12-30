@@ -42,9 +42,9 @@ final class CalendarModel {
         tick(opening: true)
     }
 
-    func refreshTab() {
-        if tab == .tasks { tasks.refresh() }
-        else { refresh() }
+    private func startSync() {
+        refresh()
+        tasks.refresh()
     }
 
     var days: [Date] { calendar.grid(for: selected) }
@@ -56,7 +56,7 @@ final class CalendarModel {
             do {
                 guard try await cli.signedIn(), !Task.isCancelled else { return }
                 state = .calendar
-                refresh()
+                startSync()
             } catch { showError(error) }
         }
     }
@@ -85,7 +85,7 @@ final class CalendarModel {
                 tasks.reset()
                 state = .calendar
                 selected = calendar.startOfDay(for: .now)
-                refreshTab()
+                startSync()
             } catch {
                 guard !Task.isCancelled else { return }
                 state = tab == .tasks ? .calendar : .signedOut
@@ -144,18 +144,18 @@ final class CalendarModel {
         let previous = now
         now = Date()
         guard state == .calendar else { return }
-        if tab == .tasks { tasks.refreshIfNeeded(after: opening ? 60 : 300) }
+        tasks.refreshIfNeeded(after: opening && tab == .tasks ? 60 : 300)
         if calendar.timeZone != TimeZone.current {
             calendar = .local
             selected = calendar.startOfDay(for: now)
             clearMonths()
-            if tab == .calendar { refresh() }
+            refresh()
         } else if calendar.isDate(selected, inSameDayAs: previous),
                   !calendar.isDate(previous, inSameDayAs: now) {
             selected = calendar.startOfDay(for: now)
             showMonth()
-            if tab == .calendar && !refreshing { refresh() }
-        } else if tab == .calendar, !refreshing, opening || error == nil,
+            if !refreshing { refresh() }
+        } else if !refreshing, !opening || tab == .calendar,
                   error != nil || now.timeIntervalSince(updated ?? .distantPast) > (opening ? 60 : 300) {
             refresh()
         }
@@ -226,7 +226,7 @@ final class CalendarModel {
                     tasks.reset()
                     state = .signedOut
                     self.error = LarkError.authorization.errorDescription
-                } else {
+                } else if updated == nil {
                     showError(error)
                 }
             }
