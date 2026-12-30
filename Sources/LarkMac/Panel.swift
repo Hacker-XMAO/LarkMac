@@ -12,7 +12,9 @@ struct Panel: View {
                             Text("日历").tag(CalendarModel.Tab.calendar)
                             Text("任务").tag(CalendarModel.Tab.tasks)
                         }
-                        .labelsHidden().pickerStyle(.segmented).frame(maxWidth: .infinity)
+                        .labelsHidden().pickerStyle(.segmented).fixedSize()
+                        .background { TabHoverArea(model: model) }
+                        .frame(maxWidth: .infinity)
                         Menu { actions } label: {
                             Image(systemName: "ellipsis.circle").frame(width: 20, height: 21)
                         }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多")
@@ -158,6 +160,55 @@ struct Panel: View {
                 .frame(height: CGFloat(min(model.events.count, 4)) * 49)
                 .padding(.bottom, 12)
             }
+        }
+    }
+}
+
+// Measure the native segmented picker itself, excluding the header margins and menu.
+private struct TabHoverArea: NSViewRepresentable {
+    let model: CalendarModel
+
+    func makeNSView(context: Context) -> Tracker { Tracker() }
+    func updateNSView(_ view: Tracker, context: Context) { view.model = model }
+    static func dismantleNSView(_ view: Tracker, coordinator: ()) { view.stop() }
+
+    final class Tracker: NSView {
+        weak var model: CalendarModel?
+        private var monitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard let window else { return }
+            window.acceptsMouseMovedEvents = true
+            let events: NSEvent.EventTypeMask = [.mouseMoved, .mouseExited, .leftMouseDragged]
+            monitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+                self?.track(event)
+                return event
+            }
+        }
+
+        private func track(_ event: NSEvent) {
+            guard let window, window.isVisible, event.window === window, event.type != .leftMouseDragged else {
+                model?.hoverTab(nil)
+                return
+            }
+            let point = convert(event.locationInWindow, from: nil)
+            guard bounds.contains(point) else {
+                model?.hoverTab(nil)
+                return
+            }
+            guard event.type == .mouseMoved else { return }
+            let left = point.x < bounds.midX
+            model?.hoverTab(left == (userInterfaceLayoutDirection == .leftToRight) ? .calendar : .tasks)
+        }
+
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            model?.hoverTab(nil)
         }
     }
 }

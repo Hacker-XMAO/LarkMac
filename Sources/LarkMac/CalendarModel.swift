@@ -30,14 +30,33 @@ final class CalendarModel {
     @ObservationIgnored private let cli: LarkCLI
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var loginID: UUID?
+    @ObservationIgnored private var hoverTarget: Tab?
+    @ObservationIgnored private var hoverTask: Task<Void, Never>?
 
     init(cli: LarkCLI = LarkCLI()) {
         self.cli = cli
         self.tasks = TaskListModel(cli: cli)
     }
 
+    func hoverTab(_ target: Tab?) {
+        guard target != hoverTarget else { return }
+        hoverTask?.cancel()
+        hoverTask = nil
+        hoverTarget = target
+        guard let target, state == .calendar, target != tab else { return }
+        // Passing over a tab on the way to the calendar should not change the panel.
+        hoverTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.hoverTask = nil
+            self?.selectTab(target)
+        }
+    }
+
     func selectTab(_ newTab: Tab) {
-        guard state == .calendar else { return }
+        hoverTab(nil)
+        guard state == .calendar, newTab != tab else { return }
         tab = newTab
         tick(opening: true)
     }
@@ -258,7 +277,7 @@ final class CalendarModel {
         error = (issue as? LarkError)?.errorDescription ?? "无法连接飞书组件，请重试。"
     }
 
-    func stop() { operation?.cancel(); clearMonths(); tasks.reset() }
+    func stop() { hoverTab(nil); operation?.cancel(); clearMonths(); tasks.reset() }
 
     #if DEBUG
     var loadedMonthCount: Int { cache.count }

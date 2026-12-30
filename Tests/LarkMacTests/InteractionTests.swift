@@ -239,6 +239,38 @@ extension LarkMacTests {
     }
 
     @MainActor
+    func testHoverSwitchesBothWaysAndKeepsDraft() async throws {
+        let model = CalendarModel()
+        model.preview([], date: .now)
+        model.tasks.preview([])
+        model.hoverTab(.tasks)
+        try await waitFor { model.tab == .tasks }
+        model.tasks.draft = "未提交的任务"
+        model.hoverTab(.calendar)
+        try await waitFor { model.tab == .calendar }
+        model.hoverTab(.tasks)
+        try await waitFor { model.tab == .tasks }
+        model.hoverTab(nil)
+        XCTAssertEqual(model.tab, .tasks)
+        XCTAssertEqual(model.tasks.draft, "未提交的任务")
+        XCTAssertTrue(model.tasks.pending.isEmpty)
+    }
+
+    @MainActor
+    func testHoverCancelsWhenPointerLeavesOrReturnsToSelectedTab() async throws {
+        let model = CalendarModel()
+        model.preview([], date: .now)
+        model.tasks.preview([])
+        for destination: CalendarModel.Tab? in [nil, .calendar] {
+            model.hoverTab(.tasks)
+            try await Task.sleep(for: .milliseconds(25))
+            model.hoverTab(destination)
+            try await Task.sleep(for: .milliseconds(160))
+            XCTAssertEqual(model.tab, .calendar)
+        }
+    }
+
+    @MainActor
     func testPopupClickRouting() {
         _ = NSApplication.shared
         let panel = NSWindow()
