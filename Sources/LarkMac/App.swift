@@ -99,7 +99,6 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func closePanel() { popover.performClose(nil) }
     func applicationDidResignActive(_ notification: Notification) { closePanel() }
-    func popoverWillClose(_ notification: Notification) { model.hoverTab(nil) }
     func popoverDidClose(_ notification: Notification) { dismissal.stop() }
     @objc private func logout() { model.logout() }
     func applicationWillTerminate(_ notification: Notification) { dismissal.stop(); model.stop() }

@@ -239,35 +239,21 @@ extension LarkMacTests {
     }
 
     @MainActor
-    func testHoverSwitchesBothWaysAndKeepsDraft() async throws {
+    func testTabSelectionPreservesDraftAndDate() {
         let model = CalendarModel()
         model.preview([], date: .now)
         model.tasks.preview([])
-        model.hoverTab(.tasks)
-        try await waitFor { model.tab == .tasks }
-        model.tasks.draft = "未提交的任务"
-        model.hoverTab(.calendar)
-        try await waitFor { model.tab == .calendar }
-        model.hoverTab(.tasks)
-        try await waitFor { model.tab == .tasks }
-        model.hoverTab(nil)
+        let selected = model.selected
+        XCTAssertEqual(model.tab, .calendar)
+        model.selectTab(.tasks)
         XCTAssertEqual(model.tab, .tasks)
+        model.tasks.draft = "未提交的任务"
+        model.selectTab(.calendar)
+        XCTAssertEqual(model.tab, .calendar)
+        XCTAssertEqual(model.selected, selected)
+        model.selectTab(.tasks)
         XCTAssertEqual(model.tasks.draft, "未提交的任务")
         XCTAssertTrue(model.tasks.pending.isEmpty)
-    }
-
-    @MainActor
-    func testHoverCancelsWhenPointerLeavesOrReturnsToSelectedTab() async throws {
-        let model = CalendarModel()
-        model.preview([], date: .now)
-        model.tasks.preview([])
-        for destination: CalendarModel.Tab? in [nil, .calendar] {
-            model.hoverTab(.tasks)
-            try await Task.sleep(for: .milliseconds(25))
-            model.hoverTab(destination)
-            try await Task.sleep(for: .milliseconds(160))
-            XCTAssertEqual(model.tab, .calendar)
-        }
     }
 
     @MainActor
