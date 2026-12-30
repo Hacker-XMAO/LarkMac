@@ -2,12 +2,17 @@ import Foundation
 
 enum LarkError: LocalizedError, Equatable {
     case missingCLI, configuration, authorization, network, badResponse, fetch, logout
+    case taskAccess, taskLoad, taskCreate, taskChange
 
     var errorDescription: String? {
         switch self {
         case .missingCLI: "找不到随附的飞书组件，请重新安装 LarkMac。"
         case .configuration: "飞书应用配置未完成。请重试，或向管理员确认应用创建权限。"
-        case .authorization: "请登录飞书，并允许读取日程。"
+        case .authorization: "请登录飞书，并允许读取日程及管理任务。"
+        case .taskAccess: "需要授权读取和更新飞书任务。"
+        case .taskLoad: "无法读取任务，请刷新重试。"
+        case .taskCreate: "未能确认创建结果，请刷新后重试。"
+        case .taskChange: "未能更新任务状态，请刷新后重试。"
         case .network: "连接飞书超时或网络不可用，请稍后重试。"
         case .badResponse: "无法识别飞书返回的日程。"
         case .fetch: "读取日程失败，请检查日历权限或稍后重试。"
@@ -33,9 +38,7 @@ struct LarkCLI: Sendable {
 
     func signedIn() async throws -> Bool {
         guard configured else { return false }
-        let result = try await run(["auth", "status", "--json"], failure: .configuration)
-        struct Status: Decodable { let identity: String }
-        return try JSONDecoder().decode(Status.self, from: result).identity == "user"
+        return try await status().identity == "user"
     }
 
     func login(onLink: @escaping @Sendable (LoginStage, URL) -> Void) async throws {
@@ -43,7 +46,8 @@ struct LarkCLI: Sendable {
             _ = try await run(["config", "init", "--new", "--brand", "feishu", "--lang", "zh"],
                               failure: .configuration, stage: .configure) { onLink(.configure, $0) }
         }
-        _ = try await run(["auth", "login", "--scope", "calendar:calendar.event:read", "--json"],
+        _ = try await run(["auth", "login", "--scope",
+                           "calendar:calendar.event:read task:task:read task:task:write", "--json"],
                           failure: .authorization, stage: .authorize) { onLink(.authorize, $0) }
         guard try await signedIn() else { throw LarkError.authorization }
     }
@@ -81,7 +85,7 @@ struct LarkCLI: Sendable {
         return url
     }
 
-    private func run(_ arguments: [String], failure: LarkError, stage: LoginStage? = nil,
+    func run(_ arguments: [String], failure: LarkError, stage: LoginStage? = nil,
                      onLink: (@Sendable (URL) -> Void)? = nil) async throws -> Data {
         try Task.checkCancellation()
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw LarkError.missingCLI }
@@ -138,6 +142,7 @@ struct LarkCLI: Sendable {
                         switch process.terminationStatus {
                         case 0: continuation.resume(returning: output)
                         case 3 where failure == .fetch: throw LarkError.authorization
+                        case 3 where arguments.first == "task": throw LarkError.taskAccess
                         case 4: throw LarkError.network
                         default: throw failure
                         }

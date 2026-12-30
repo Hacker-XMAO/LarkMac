@@ -6,6 +6,7 @@ import SwiftUI
 final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model = CalendarModel()
     private let popover = NSPopover()
+    private let dismissal = PopoverDismissal()
     private var item: NSStatusItem!
     private var timer: Timer?
     private var stamp: Int?
@@ -22,14 +23,14 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let controller = NSHostingController(rootView: Panel(model: model))
         controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
         popover.contentViewController = controller
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined
         popover.delegate = self
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        item.button?.toolTip = "LarkMac · 飞书日历"
+        item.button?.toolTip = "LarkMac · 飞书日历和任务"
         updateIcon()
         model.restore()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
@@ -40,6 +41,8 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateIcon),
                                                            name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(closePanel),
+                                                           name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
     }
 
     @objc private func updateIcon() {
@@ -76,7 +79,8 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(nil)
             let menu = NSMenu()
             if model.state == .calendar {
-                menu.addItem(withTitle: "刷新日程", action: #selector(refresh), keyEquivalent: "r").target = self
+                menu.addItem(withTitle: model.tab == .tasks ? "刷新任务" : "刷新日程",
+                             action: #selector(refresh), keyEquivalent: "r").target = self
                 menu.addItem(withTitle: "退出登录", action: #selector(logout), keyEquivalent: "").target = self
                 menu.addItem(.separator())
             }
@@ -87,17 +91,18 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } else if popover.isShown {
             popover.performClose(nil)
         } else {
-            model.tick()
-            if model.state == .calendar, !model.refreshing,
-               model.error != nil || Date().timeIntervalSince(model.updated ?? .distantPast) > 60 {
-                model.refresh()
-            }
+            model.tick(opening: true)
+            NSApp.activate()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            if popover.isShown { dismissal.start(popover, button: button) }
         }
     }
 
-    @objc private func refresh() { model.refresh() }
+    @objc private func closePanel() { popover.performClose(nil) }
+    func applicationDidResignActive(_ notification: Notification) { closePanel() }
+    func popoverDidClose(_ notification: Notification) { dismissal.stop() }
+    @objc private func refresh() { model.refreshTab() }
     @objc private func logout() { model.logout() }
-    func applicationWillTerminate(_ notification: Notification) { model.stop() }
+    func applicationWillTerminate(_ notification: Notification) { dismissal.stop(); model.stop() }
 }

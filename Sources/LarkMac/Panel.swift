@@ -7,10 +7,24 @@ struct Panel: View {
         Group {
             if model.state == .calendar {
                 VStack(spacing: 0) {
-                    monthHeader
-                    monthGrid
-                    Divider().padding(.horizontal, 16)
-                    agenda
+                    ZStack(alignment: .trailing) {
+                        Picker("内容", selection: Binding(get: { model.tab }, set: model.selectTab)) {
+                            Text("日历").tag(CalendarModel.Tab.calendar)
+                            Text("任务").tag(CalendarModel.Tab.tasks)
+                        }
+                        .labelsHidden().pickerStyle(.segmented).frame(maxWidth: .infinity)
+                        Menu { actions } label: {
+                            Image(systemName: "ellipsis.circle").frame(width: 20, height: 21)
+                        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多")
+                    }.padding(.horizontal, 17).padding(.top, 14)
+                    if model.tab == .calendar {
+                        monthHeader
+                        monthGrid
+                        Divider().padding(.horizontal, 16)
+                        agenda
+                    } else {
+                        TaskPanel(tasks: model.tasks, authorizationError: model.error, authorize: model.login)
+                    }
                 }
                 .frame(width: 334)
             } else {
@@ -24,6 +38,7 @@ struct Panel: View {
     @ViewBuilder private var actions: some View {
         if model.state == .calendar {
             Button("退出登录", action: model.logout)
+                .disabled(model.tasks.writing)
             Divider()
         }
         Button("退出 LarkMac") { NSApplication.shared.terminate(nil) }
@@ -44,7 +59,7 @@ struct Panel: View {
             case .signingIn(let stage):
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(stage == .configure ? "请在浏览器中确认创建应用" : "请在浏览器中授权读取日程")
+                    Text(stage == .configure ? "请在浏览器中确认创建应用" : "请在浏览器中授权日历和任务")
                 }
                 HStack {
                     Button("取消", action: model.cancelLogin).keyboardShortcut(.cancelAction)
@@ -115,7 +130,7 @@ struct Panel: View {
                     Text("\(model.events.count) 项").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if model.refreshing {
+                if model.refreshing && model.updated == nil {
                     ProgressView().controlSize(.small)
                 } else {
                     Button(action: model.refresh) {
@@ -123,9 +138,6 @@ struct Panel: View {
                     }.help(model.updated.map { "刷新日程 · 上次更新 \(model.calendar.timeLabel($0))" } ?? "刷新日程")
                         .keyboardShortcut("r")
                 }
-                Menu { actions } label: {
-                    Image(systemName: "ellipsis.circle").frame(width: 20, height: 21)
-                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多")
             }
             .buttonStyle(.borderless)
             .padding(.horizontal, 19).padding(.vertical, 10)
@@ -139,8 +151,9 @@ struct Panel: View {
             if model.events.isEmpty {
                 if model.error == nil {
                     HStack(spacing: 6) {
-                        Image(systemName: model.refreshing ? "calendar" : "calendar.badge.checkmark")
-                        Text(model.refreshing ? "正在读取日程…" : "当天没有日程")
+                        let waiting = model.refreshing && model.entries[model.selected] == nil
+                        Image(systemName: waiting ? "calendar" : "calendar.badge.checkmark")
+                        Text(waiting ? "正在读取日程…" : "当天没有日程")
                     }.foregroundStyle(.secondary).frame(height: 63).padding(.bottom, 12)
                 }
             } else {

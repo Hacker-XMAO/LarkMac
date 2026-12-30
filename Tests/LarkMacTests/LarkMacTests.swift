@@ -78,7 +78,7 @@ final class LarkMacTests: XCTestCase {
         }
     }
 
-    private func stub(_ body: String) throws -> LarkCLI {
+    func stub(_ body: String) throws -> LarkCLI {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         addTeardownBlock { try FileManager.default.removeItem(at: url) }
@@ -98,7 +98,7 @@ final class LarkMacTests: XCTestCase {
             printf 'cli\n' >&2
             touch config.json ;;
           "auth login")
-            test "$*" = "auth login --scope calendar:calendar.event:read --json"
+            test "$*" = "auth login --scope calendar:calendar.event:read task:task:read task:task:write --json"
             echo '{"event":"device_authorization","verification_uri_complete":"https://accounts.feishu.cn/verify"}'
             touch session ;;
           "auth status")

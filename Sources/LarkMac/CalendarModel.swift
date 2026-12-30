@@ -3,11 +3,14 @@ import Observation
 
 @MainActor @Observable
 final class CalendarModel {
+    enum Tab { case calendar, tasks }
     enum State: Equatable {
         case signedOut, signingIn(LoginStage), calendar, signingOut
     }
 
     private(set) var state: State = .signedOut
+    private(set) var tab: Tab = .calendar
+    let tasks: TaskListModel
     private(set) var calendar = Calendar.local
     private(set) var selected = Calendar.local.startOfDay(for: .now)
     private(set) var entries: [Date: [Event]] = [:]
@@ -17,11 +20,32 @@ final class CalendarModel {
     private(set) var updated: Date?
     private(set) var now = Date()
 
+    private struct Month {
+        let dates: [Date: [Event]]
+        let updated: Date
+    }
+
+    @ObservationIgnored private var cache: [Date: Month] = [:]
+    @ObservationIgnored private var requests: [Date: Task<Void, Never>] = [:]
     @ObservationIgnored private let cli: LarkCLI
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var loginID: UUID?
 
-    init(cli: LarkCLI = LarkCLI()) { self.cli = cli }
+    init(cli: LarkCLI = LarkCLI()) {
+        self.cli = cli
+        self.tasks = TaskListModel(cli: cli)
+    }
+
+    func selectTab(_ newTab: Tab) {
+        guard state == .calendar else { return }
+        tab = newTab
+        tick(opening: true)
+    }
+
+    func refreshTab() {
+        if tab == .tasks { tasks.refresh() }
+        else { refresh() }
+    }
 
     var days: [Date] { calendar.grid(for: selected) }
     var events: [Event] { entries[selected, default: []] }
@@ -38,8 +62,9 @@ final class CalendarModel {
     }
 
     func login() {
-        guard state == .signedOut else { return }
+        guard state == .signedOut || (state == .calendar && tab == .tasks && tasks.needsAccess) else { return }
         operation?.cancel()
+        clearMonths()
         error = nil
         state = .signingIn(cli.configured ? .authorize : .configure)
         let id = UUID()
@@ -57,12 +82,13 @@ final class CalendarModel {
                 guard !Task.isCancelled else { return }
                 loginID = nil
                 verification = nil
+                tasks.reset()
                 state = .calendar
                 selected = calendar.startOfDay(for: .now)
-                refresh()
+                refreshTab()
             } catch {
                 guard !Task.isCancelled else { return }
-                state = .signedOut
+                state = tab == .tasks ? .calendar : .signedOut
                 loginID = nil
                 verification = nil
                 showError(error)
@@ -80,17 +106,17 @@ final class CalendarModel {
         loginID = nil
         operation?.cancel()
         verification = nil
-        state = .signedOut
+        state = tab == .tasks ? .calendar : .signedOut
         error = nil
     }
 
     func logout() {
-        guard state == .calendar else { return }
+        guard state == .calendar, !tasks.writing else { return }
         operation?.cancel()
+        tasks.reset()
+        tab = .calendar
         state = .signingOut
-        entries = [:]
-        updated = nil
-        refreshing = false
+        clearMonths()
         error = nil
         operation = Task {
             do {
@@ -106,11 +132,7 @@ final class CalendarModel {
     func select(_ date: Date) {
         let switching = !calendar.isDate(selected, equalTo: date, toGranularity: .month)
         selected = calendar.startOfDay(for: date)
-        if switching {
-            entries = [:]
-            updated = nil
-            refresh()
-        }
+        if switching { showMonth() }
     }
 
     func moveMonth(_ direction: Int) {
@@ -118,56 +140,117 @@ final class CalendarModel {
         select(next)
     }
 
-    func tick() {
+    func tick(opening: Bool = false) {
         let previous = now
         now = Date()
         guard state == .calendar else { return }
+        if tab == .tasks { tasks.refreshIfNeeded(after: opening ? 60 : 300) }
         if calendar.timeZone != TimeZone.current {
             calendar = .local
             selected = calendar.startOfDay(for: now)
-            entries = [:]
-            updated = nil
-            refresh()
+            clearMonths()
+            if tab == .calendar { refresh() }
         } else if calendar.isDate(selected, inSameDayAs: previous),
                   !calendar.isDate(previous, inSameDayAs: now) {
-            select(now)
-            if !refreshing { refresh() }
-        } else if !refreshing, let updated, now.timeIntervalSince(updated) > 300, error == nil {
+            selected = calendar.startOfDay(for: now)
+            showMonth()
+            if tab == .calendar && !refreshing { refresh() }
+        } else if tab == .calendar, !refreshing, opening || error == nil,
+                  error != nil || now.timeIntervalSince(updated ?? .distantPast) > (opening ? 60 : 300) {
             refresh()
         }
+    }
+
+    private var currentMonth: Date { calendar.monthStart(selected) }
+
+    private func showMonth() {
+        let month = currentMonth
+        let snapshot = cache[month]
+        // Even a cache miss can share a week with the last visible grid.
+        let visible = Set(days)
+        entries = snapshot?.dates ?? entries.filter { visible.contains($0.key) }
+        updated = snapshot?.updated
+        error = nil
+        refreshing = false
+        if Date().timeIntervalSince(updated ?? .distantPast) >= 300 { refresh() }
+        else { prefetch() }
     }
 
     func refresh() {
         guard state == .calendar else { return }
-        operation?.cancel()
-        refreshing = true
         error = nil
-        let range = days
-        operation = Task {
-            do {
-                let items = try await cli.agenda(days: range, calendar: calendar)
-                guard !Task.isCancelled else { return }
-                populate(items, for: range)
-            } catch {
-                guard !Task.isCancelled else { return }
-                refreshing = false
-                if error as? LarkError == .authorization {
-                    entries = [:]
-                    updated = nil
-                    state = .signedOut
-                }
-                showError(error)
+        refreshing = true
+        request(currentMonth)
+    }
+
+    private func prefetch() {
+        let month = currentMonth
+        for direction in [-1, 1] {
+            guard let next = calendar.date(byAdding: .month, value: direction, to: month) else { continue }
+            if Date().timeIntervalSince(cache[next]?.updated ?? .distantPast) >= 300 {
+                request(next)
             }
         }
     }
 
-    private func populate(_ items: [Event], for range: [Date]) {
-        entries = Dictionary(uniqueKeysWithValues: range.map { day in
+    private func request(_ month: Date) {
+        guard requests[month] == nil else { return }
+        let range = calendar.grid(for: month)
+        // Limit work during rapid navigation. An in-flight neighbour can become the visible month.
+        for (key, work) in requests where distance(to: key) > 1 {
+            work.cancel()
+            requests[key] = nil
+        }
+        requests[month] = Task {
+            defer { if !Task.isCancelled { requests[month] = nil } }
+            do {
+                try Task.checkCancellation()
+                let items = try await cli.agenda(days: range, calendar: calendar)
+                try Task.checkCancellation()
+                let snapshot = Month(dates: group(items, for: range), updated: .now)
+                cache[month] = snapshot
+                if cache.count > 7, let farthest = cache.keys.max(by: { distance(to: $0) < distance(to: $1) }) {
+                    cache[farthest] = nil
+                }
+                guard month == currentMonth else { return }
+                entries = snapshot.dates
+                updated = snapshot.updated
+                refreshing = false
+                error = nil
+                prefetch()
+            } catch {
+                guard !Task.isCancelled, month == currentMonth else { return }
+                refreshing = false
+                if error as? LarkError == .authorization, tab == .calendar, !tasks.writing {
+                    clearMonths()
+                    tasks.reset()
+                    state = .signedOut
+                    self.error = LarkError.authorization.errorDescription
+                } else {
+                    showError(error)
+                }
+            }
+        }
+    }
+
+    private func distance(to month: Date) -> Int {
+        abs(calendar.dateComponents([.month], from: currentMonth, to: month).month ?? 0)
+    }
+
+    private func group(_ items: [Event], for range: [Date]) -> [Date: [Event]] {
+        Dictionary(uniqueKeysWithValues: range.map { day in
             let interval = calendar.dateInterval(of: .day, for: day)!
             return (day, items.filter { $0.overlaps(interval) })
         })
+    }
+
+    private func clearMonths() {
+        for request in requests.values { request.cancel() }
+        requests.removeAll()
+        cache.removeAll()
+        entries = [:]
         refreshing = false
-        updated = .now
+        updated = nil
     }
 
     private func showError(_ issue: Error) {
@@ -175,14 +258,15 @@ final class CalendarModel {
         error = (issue as? LarkError)?.errorDescription ?? "无法连接飞书组件，请重试。"
     }
 
-    func stop() { operation?.cancel() }
+    func stop() { operation?.cancel(); clearMonths(); tasks.reset() }
 
     #if DEBUG
+    var loadedMonthCount: Int { cache.count }
     func preview(_ items: [Event], date: Date) {
         now = date
         selected = calendar.startOfDay(for: date)
         state = .calendar
-        populate(items, for: days)
+        entries = group(items, for: days)
         updated = date
     }
     #endif
