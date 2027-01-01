@@ -6,14 +6,16 @@ struct TaskPanel: View {
     let authorize: () -> Void
 
     var body: some View {
-        if tasks.needsAccess {
+        if tasks.accessRequired == .login || tasks.accessRequired == .read {
+            let login = tasks.accessRequired == .login
             VStack(spacing: 12) {
                 Image(systemName: "checklist").font(.title).foregroundStyle(Color.accentColor)
                 Text("我负责的").font(.headline)
-                Text(authorizationError ?? "授权后即可查看、新建和完成飞书任务。")
+                Text(authorizationError ?? (login ? "飞书登录已失效，请重新登录。" : "授权后即可查看、新建和完成飞书任务。"))
                     .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .frame(width: 240).fixedSize(horizontal: false, vertical: true)
-                Button("授权飞书任务", action: authorize).buttonStyle(.borderedProminent)
+                Button(login ? "重新登录飞书" : "授权飞书任务", action: authorize)
+                    .buttonStyle(.borderedProminent).disabled(tasks.writing)
             }.padding(.vertical, 32)
         } else {
             VStack(spacing: 12) {
@@ -41,7 +43,12 @@ struct TaskPanel: View {
                 .padding(.horizontal, 10).frame(height: 34)
                 .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
                 .padding(.horizontal, 15)
-                if let error = tasks.error {
+                if tasks.accessRequired == .write {
+                    HStack {
+                        Text("新建或修改任务需要写入权限。").foregroundStyle(.secondary)
+                        Button("授权", action: authorize).buttonStyle(.link).disabled(tasks.writing)
+                    }.font(.callout)
+                } else if let error = tasks.error {
                     Text(error).foregroundStyle(.secondary).font(.callout)
                         .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 18)
                 }

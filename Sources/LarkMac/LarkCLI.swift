@@ -1,13 +1,14 @@
 import Foundation
 
 enum LarkError: LocalizedError, Equatable {
-    case missingCLI, configuration, authorization, network, badResponse, fetch, logout
+    case missingCLI, configuration, sessionUnavailable, authorization, network, badResponse, fetch, logout
     case taskAccess, taskLoad, taskCreate, taskChange
 
     var errorDescription: String? {
         switch self {
         case .missingCLI: "找不到随附的飞书组件，请重新安装 LarkMac。"
         case .configuration: "飞书应用配置未完成。请重试，或向管理员确认应用创建权限。"
+        case .sessionUnavailable: "暂时无法读取飞书登录状态，请稍后重试。"
         case .authorization: "请登录飞书，并允许读取日程及管理任务。"
         case .taskAccess: "需要授权读取和更新飞书任务。"
         case .taskLoad: "暂时无法读取飞书任务。"
@@ -36,6 +37,40 @@ struct LarkCLI: Sendable {
         FileManager.default.fileExists(atPath: directory.appendingPathComponent("config.json").path)
     }
 
+    struct Status: Decodable {
+        struct User: Decodable {
+            let openId: String?
+            let status: String?
+            let tokenStatus: String?
+
+            var signedOut: Bool {
+                tokenStatus == "expired" || (status == "missing" && tokenStatus == nil)
+            }
+        }
+        struct Identities: Decodable { let user: User? }
+        let identity: String
+        let identities: Identities?
+    }
+
+    func status() async throws -> Status {
+        // During keychain recovery the CLI can briefly report a bot as the default
+        // identity while a valid or renewable user session still exists.
+        func probe() async throws -> Status {
+            let data = try await run(["auth", "status", "--json"], failure: .sessionUnavailable)
+            let current = try JSONDecoder().decode(Status.self, from: data)
+            if current.identity != "user", let user = current.identities?.user,
+               user.status == "error" || user.tokenStatus == "valid" || user.tokenStatus == "needs_refresh" {
+                throw LarkError.sessionUnavailable
+            }
+            return current
+        }
+        do { return try await probe() }
+        catch LarkError.sessionUnavailable {
+            try await Task.sleep(for: .milliseconds(500))
+            return try await probe()
+        }
+    }
+
     func signedIn() async throws -> Bool {
         guard configured else { return false }
         return try await status().identity == "user"
@@ -60,10 +95,40 @@ struct LarkCLI: Sendable {
         guard let first = days.first, let last = days.last else { return [] }
         let end = calendar.dateInterval(of: .day, for: last)!.end.addingTimeInterval(-1)
         let iso = ISO8601DateFormatter()
-        let data = try await run(["calendar", "+agenda", "--as", "user", "--format", "json",
-                                  "--start", iso.string(from: first), "--end", iso.string(from: end)],
-                                 failure: .fetch)
+        let data = try await request(["calendar", "+agenda", "--as", "user", "--format", "json",
+                                      "--start", iso.string(from: first), "--end", iso.string(from: end)],
+                                     failure: .fetch)
         return try Event.decode(data, calendar: calendar)
+    }
+
+    // The CLI renews user tokens on API calls. Give a concurrent renewal time to finish,
+    // but never replay a mutation whose result may already have reached Feishu.
+    func request(_ arguments: [String], failure: LarkError) async throws -> Data {
+        var canRetry = failure == .fetch || failure == .taskLoad
+        while true {
+            do {
+                return try await run(arguments, failure: failure)
+            } catch let problem as AccessFailure {
+                if canRetry {
+                    canRetry = false
+                    try await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
+                switch problem {
+                case .missingScope:
+                    throw failure == .fetch ? LarkError.authorization : LarkError.taskAccess
+                case .revoked:
+                    throw LarkError.authorization
+                case .checkSession:
+                    let user = try? await status().identities?.user
+                    try Task.checkCancellation()
+                    if user?.signedOut == true { throw LarkError.authorization }
+                    throw failure
+                case .other:
+                    throw failure
+                }
+            }
+        }
     }
 
     static func verificationURL(line: String, stage: LoginStage) -> URL? {
@@ -86,7 +151,7 @@ struct LarkCLI: Sendable {
     }
 
     func run(_ arguments: [String], failure: LarkError, stage: LoginStage? = nil,
-                     onLink: (@Sendable (URL) -> Void)? = nil) async throws -> Data {
+             onLink: (@Sendable (URL) -> Void)? = nil) async throws -> Data {
         try Task.checkCancellation()
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw LarkError.missingCLI }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -108,13 +173,20 @@ struct LarkCLI: Sendable {
         process.standardInput = FileHandle.nullDevice
         // Registration streams its link on stderr. Login emits JSON lines on stdout.
         process.standardOutput = stage == .configure ? FileHandle.nullDevice as Any : pipe
-        process.standardError = stage == .configure ? pipe as Any : FileHandle.nullDevice
+        let diagnostics = arguments.first == "task" || arguments.first == "calendar" ? Pipe() : nil
+        if let diagnostics { process.standardError = diagnostics }
+        else { process.standardError = stage == .configure ? pipe as Any : FileHandle.nullDevice }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     do {
                         try child.start()
+                        // Drain stderr alongside stdout so a verbose diagnostic cannot block the CLI.
+                        let drain = diagnostics.map { pipe in
+                            DispatchWorkItem { child.readFailure(from: pipe, operation: failure) }
+                        }
+                        if let drain { DispatchQueue.global().async(execute: drain) }
                         let timeout = DispatchWorkItem { child.stop(.network) }
                         DispatchQueue.global().asyncAfter(deadline: .now() + (stage == nil ? 45 : 660),
                                                           execute: timeout)
@@ -138,11 +210,11 @@ struct LarkCLI: Sendable {
                             }
                         }
                         process.waitUntilExit()
+                        drain?.wait()
                         try child.checkCompletion()
                         switch process.terminationStatus {
                         case 0: continuation.resume(returning: output)
-                        case 3 where failure == .fetch: throw LarkError.authorization
-                        case 3 where arguments.first == "task": throw LarkError.taskAccess
+                        case 3 where diagnostics != nil: throw child.failure
                         case 4: throw LarkError.network
                         default: throw failure
                         }
@@ -155,11 +227,56 @@ struct LarkCLI: Sendable {
     }
 }
 
+// Exit 3 also covers config and transient credential errors. Only use the CLI's
+// structured fields, never its localized messages or recovery links.
+private enum AccessFailure: Error {
+    case missingScope, revoked, checkSession, other
+
+    private struct Envelope: Decodable {
+        struct Problem: Decodable {
+            let type: String
+            let subtype: String
+            let missingScopes: [String]?
+        }
+        let error: Problem
+    }
+
+    static func decode(_ data: Data, operation: LarkError) -> Self {
+        // Warnings about renewal may precede the JSON object on stderr.
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let start = data.firstIndex(of: UInt8(ascii: "{")),
+              let end = data.lastIndex(of: UInt8(ascii: "}")), start < end,
+              let issue = try? decoder.decode(Envelope.self, from: data[start...end]).error else { return .other }
+        switch (issue.type, issue.subtype) {
+        case ("authorization", "missing_scope"), ("authorization", "token_scope_insufficient"):
+            let scope = operation == .fetch ? "calendar:calendar.event:read"
+                : (operation == .taskLoad ? "task:task:read" : "task:task:write")
+            if let missing = issue.missingScopes, !missing.isEmpty, !missing.contains(scope) { return .other }
+            return .missingScope
+        case ("authorization", "user_unauthorized"), ("authentication", "refresh_token_revoked"),
+             ("authentication", "refresh_token_expired"), ("authentication", "refresh_token_invalid"):
+            return .revoked
+        case ("authentication", "token_missing"), ("authentication", "token_invalid"),
+             ("authentication", "token_expired"), ("authentication", "invalid_grant"),
+             ("authentication", "refresh_token_reused"):
+            return .checkSession
+        default: return .other
+        }
+    }
+}
+
 // Serialise launching with cancellation so a cancelled task cannot leave a polling CLI running.
 private final class Child: @unchecked Sendable {
     let process = Process()
     private let lock = NSLock()
     private var stopped: Error?
+    private(set) var failure = AccessFailure.other
+
+    func readFailure(from pipe: Pipe, operation: LarkError) {
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        failure = .decode(data, operation: operation)
+    }
 
     func start() throws {
         try lock.withLock {

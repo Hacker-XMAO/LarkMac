@@ -8,7 +8,9 @@ final class TaskListModel {
     var finished: [FeishuTask] { Array(history.prefix(3)) }
     private(set) var morePending: String?
     private(set) var showsFinished = false
-    private(set) var needsAccess = false
+    enum AccessRequired { case login, read, write }
+    private(set) var accessRequired: AccessRequired?
+    var needsAccess: Bool { accessRequired != nil }
     private(set) var error: String?
     private(set) var updated: Date?
     var draft = "" {
@@ -17,7 +19,7 @@ final class TaskListModel {
 
     private enum Mutation: Hashable { case create, toggle(String) }
     private var writes: [Mutation: Task<Void, Never>] = [:]
-    private var owner: String?
+    @ObservationIgnored private var deniedAt: Date?
     @ObservationIgnored private var creationKey = UUID()
     @ObservationIgnored private var read: Task<Void, Never>?
     @ObservationIgnored private let cli: LarkCLI
@@ -28,25 +30,24 @@ final class TaskListModel {
     var writing: Bool { !writes.isEmpty }
     var creating: Bool { writes[.create] != nil }
     var canCreate: Bool {
-        owner != nil && !creating && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        updated != nil && !creating && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func refreshIfNeeded(after seconds: TimeInterval) {
-        guard !needsAccess, Date().timeIntervalSince(updated ?? .distantPast) > seconds else { return }
+        guard Date().timeIntervalSince(deniedAt ?? updated ?? .distantPast) > seconds else { return }
         refresh()
     }
 
     func refresh() {
         load {
-            let id = try await self.cli.taskOwner()
-            try Task.checkCancellation()
-            self.owner = id
-            async let open = self.cli.tasks(completed: false)
-            async let done = self.cli.completedTasks()
-            let (page, history) = try await (open, done)
+            // Let the first user request renew the session before fetching history.
+            let page = try await self.cli.tasks(completed: false)
+            let history = try await self.cli.completedTasks()
             try Task.checkCancellation()
 
             // Publish both sections together. Leave the current rows on screen while reading.
+            if self.accessRequired != .write { self.accessRequired = nil }
+            self.deniedAt = nil
             self.history = history
             self.replacePending(page, append: false)
             self.updated = .now
@@ -82,18 +83,29 @@ final class TaskListModel {
             do { try await action() }
             catch {
                 guard !Task.isCancelled else { return }
-                if error as? LarkError == .taskAccess { needsAccess = true }
-                else if updated == nil { self.error = LarkError.taskLoad.errorDescription }
+                if !requireAccess(for: error, writing: false), updated == nil {
+                    self.error = LarkError.taskLoad.errorDescription
+                }
             }
         }
     }
 
+    private func requireAccess(for error: Error, writing: Bool) -> Bool {
+        switch error as? LarkError {
+        case .authorization: accessRequired = .login
+        case .taskAccess: accessRequired = writing ? .write : .read
+        default: return false
+        }
+        deniedAt = .now
+        return true
+    }
+
     func create() {
-        guard canCreate, let owner else { return }
+        guard canCreate else { return }
         let title = draft
         let key = creationKey
         write(.create) {
-            let item = try await self.cli.createTask(title: title, owner: owner, key: key)
+            let item = try await self.cli.createTask(title: title, key: key)
             try Task.checkCancellation()
             self.pending.removeAll { $0.id == item.id }
             self.pending.insert(item, at: 0)
@@ -122,32 +134,41 @@ final class TaskListModel {
         else { pending.insert(item, at: min(index, pending.count)) }
     }
 
+    func cancelRead() {
+        read?.cancel()
+        read = nil
+    }
+
     // A read started before a tap must never overwrite the edit, even if its result arrives late.
     private func write(_ key: Mutation, rollback: @escaping () -> Void = {},
                        action: @escaping @MainActor () async throws -> Void) {
-        read?.cancel()
-        read = nil
+        cancelRead()
         error = nil
         writes[key] = Task {
             defer { if !Task.isCancelled { writes[key] = nil } }
-            do { try await action() }
-            catch {
+            do {
+                try await action()
+                if !Task.isCancelled, accessRequired == .write {
+                    accessRequired = nil
+                    deniedAt = nil
+                }
+            } catch {
                 guard !Task.isCancelled else { return }
                 rollback()
-                if error as? LarkError == .taskAccess { needsAccess = true }
-                else { self.error = (error as? LarkError)?.errorDescription ?? "无法连接飞书，请重试。" }
+                if !requireAccess(for: error, writing: true) {
+                    self.error = (error as? LarkError)?.errorDescription ?? "无法连接飞书，请重试。"
+                }
             }
         }
     }
 
     func reset() {
-        read?.cancel()
-        read = nil
+        cancelRead()
         for work in writes.values { work.cancel() }
         writes.removeAll()
-        owner = nil
         draft = ""
-        needsAccess = false
+        accessRequired = nil
+        deniedAt = nil
         error = nil
         updated = nil
         showsFinished = false
@@ -158,7 +179,6 @@ final class TaskListModel {
 
     #if DEBUG
     func preview(_ items: [FeishuTask]) {
-        owner = "preview"
         pending = items.filter { !$0.completed }
         history = items.filter(\.completed)
         showsFinished = true

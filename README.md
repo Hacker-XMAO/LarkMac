@@ -39,6 +39,7 @@
 ## 数据与权限
 
 - 使用 [Lark CLI v1.0.102](https://github.com/larksuite/cli/releases/tag/v1.0.102) 以用户身份读取主日历和任务。登录请求 `calendar:calendar.event:read`、`task:task:read` 和 `task:task:write`。CLI 还会申请 `offline_access` 以便续期。
+- 日历和任务共用登录状态，随读取请求自动续期。临时认证异常时，应用会在后台重试读取并保留已有内容。仅缺少任务写入权限时仍可查看列表。登录失效或授权被撤销后，需要你在飞书确认。
 - 应用只在你提交新任务或切换完成状态时写入飞书任务。不会写入日程、删除任务或给其他人分配任务。
 - LarkMac 不设中转服务器，不建立日程或任务数据库。认证信息由 CLI 管理，单独使用 `~/Library/Application Support/LarkMac/CLI/` 配置目录。退出登录会清空当前日程和任务，并调用 `auth logout`，保留应用配置供下次登录。
 - 本项目由社区开发，与飞书官方没有隶属关系。

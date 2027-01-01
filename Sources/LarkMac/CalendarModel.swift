@@ -30,6 +30,7 @@ final class CalendarModel {
     @ObservationIgnored private let cli: LarkCLI
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var loginID: UUID?
+    @ObservationIgnored private var retryRestore = false
 
     init(cli: LarkCLI = LarkCLI()) {
         self.cli = cli
@@ -51,19 +52,30 @@ final class CalendarModel {
     var events: [Event] { entries[selected, default: []] }
 
     func restore() {
+        retryRestore = false
         guard cli.configured else { return }
         operation = Task {
             do {
-                guard try await cli.signedIn(), !Task.isCancelled else { return }
+                let signedIn = try await cli.signedIn()
+                try Task.checkCancellation()
+                error = nil
+                guard signedIn else { return }
                 state = .calendar
                 startSync()
-            } catch { showError(error) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                retryRestore = error as? LarkError == .sessionUnavailable
+                showError(error)
+            }
         }
     }
 
     func login() {
-        guard state == .signedOut || (state == .calendar && tab == .tasks && tasks.needsAccess) else { return }
+        guard !tasks.writing,
+              state == .signedOut || (state == .calendar && tab == .tasks && tasks.needsAccess) else { return }
         operation?.cancel()
+        retryRestore = false
+        tasks.cancelRead()
         clearMonths()
         error = nil
         state = .signingIn(cli.configured ? .authorize : .configure)
@@ -143,6 +155,7 @@ final class CalendarModel {
     func tick(opening: Bool = false) {
         let previous = now
         now = Date()
+        if state == .signedOut && retryRestore { restore() }
         guard state == .calendar else { return }
         tasks.refreshIfNeeded(after: opening && tab == .tasks ? 60 : 300)
         if calendar.timeZone != TimeZone.current {

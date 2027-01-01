@@ -117,7 +117,7 @@ extension LarkMacTests {
     func testSilentReadDoesNotClearOrBlockEdits() async throws {
         let cli = try stub(#"""
         case "$1 $2" in
-          "auth status") exec sleep 2 ;;
+          "task +get-my-tasks") exec sleep 2 ;;
           "task +complete") echo '{"ok":true,"data":{"guid":"a","status":"done"}}' ;;
           *) exit 1 ;;
         esac
@@ -168,6 +168,10 @@ extension LarkMacTests {
         case "$1 $2" in
           "auth status") echo '{"identity":"user","identities":{"user":{"scope":"calendar:calendar.event:read","openId":"ou_me"}}}' ;;
           "auth login") exec /bin/sleep 5 ;;
+          "task +get-my-tasks")
+            echo '[lark-cli] warning before JSON' >&2
+            echo '{"ok":false,"error":{"type":"authorization","subtype":"missing_scope","missing_scopes":["task:task:read"]}}' >&2
+            exit 3 ;;
           "calendar +agenda") echo '{"ok":true,"data":[]}' ;;
           *) exit 1 ;;
         esac
@@ -179,6 +183,7 @@ extension LarkMacTests {
         try await waitFor { model.state == .calendar }
         model.selectTab(.tasks)
         try await waitFor { model.tasks.needsAccess }
+        XCTAssertEqual(model.tasks.accessRequired, .read)
         model.login()
         XCTAssertEqual(model.state, .signingIn(.authorize))
         model.cancelLogin()
@@ -186,6 +191,185 @@ extension LarkMacTests {
         XCTAssertEqual(model.state, .calendar)
         try await waitFor { model.updated != nil }
         XCTAssertNil(model.error)
+    }
+
+    @MainActor
+    func testTemporarilyUnavailableCredentialsRecoverOnTickWithoutLogin() async throws {
+        let cli = try stub(#"""
+        case "$1 $2" in
+          "auth status")
+            if test -f unlocked; then
+              echo '{"identity":"user","identities":{"user":{"status":"ready","tokenStatus":"valid"}}}'
+            else
+              echo '{"identity":"bot","identities":{"user":{"status":"missing","tokenStatus":"valid"}}}'
+            fi ;;
+          "calendar +agenda") echo '{"ok":true,"data":[]}' ;;
+          "task +get-my-tasks") echo '{"ok":true,"data":{"items":[],"has_more":false}}' ;;
+          *) touch unexpected; exit 1 ;;
+        esac
+        """#)
+        try Data().write(to: cli.directory.appendingPathComponent("config.json"))
+        let model = CalendarModel(cli: cli)
+        defer { model.stop() }
+        model.restore()
+        try await waitFor { model.error != nil }
+        XCTAssertEqual(model.error, LarkError.sessionUnavailable.errorDescription)
+        try Data().write(to: cli.directory.appendingPathComponent("unlocked"))
+        model.tick()
+        try await waitFor { model.updated != nil && model.tasks.updated != nil }
+        XCTAssertEqual(model.state, .calendar)
+        XCTAssertNil(model.error)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cli.directory.appendingPathComponent("unexpected").path))
+    }
+
+    @MainActor
+    func testCalendarConfigErrorDoesNotSignOutOrResetTasks() async throws {
+        let cli = try stub(#"""
+        echo '{"ok":false,"error":{"type":"config","subtype":"not_configured"}}' >&2
+        exit 3
+        """#)
+        let model = CalendarModel(cli: cli)
+        defer { model.stop() }
+        model.preview([], date: .now)
+        model.tasks.preview([])
+        model.tasks.draft = "未提交"
+        model.refresh()
+        try await waitFor { !model.refreshing }
+        XCTAssertEqual(model.state, .calendar)
+        XCTAssertNotNil(model.updated)
+        XCTAssertEqual(model.tasks.draft, "未提交")
+        XCTAssertFalse(model.tasks.needsAccess)
+    }
+
+    @MainActor
+    func testRenewalDuringSyncRecoversWithoutTaskScopePreflightOrLogin() async throws {
+        let cli = try stub(#"""
+        case "$1 $2" in
+          "auth status")
+            echo status >> calls
+            echo '{"identity":"user","identities":{"user":{"tokenStatus":"needs_refresh","openId":"ou_me"}}}' ;;
+          "calendar +agenda") echo '{"ok":true,"data":[]}' ;;
+          "task +get-my-tasks")
+            if ! test -f renewed; then
+              touch renewed
+              echo '{"ok":false,"error":{"type":"authentication","subtype":"refresh_server_error"}}' >&2
+              exit 3
+            fi
+            echo '{"ok":true,"data":{"items":[],"has_more":false}}' ;;
+          *) echo unexpected >> calls; exit 1 ;;
+        esac
+        """#)
+        try Data().write(to: cli.directory.appendingPathComponent("config.json"))
+        let model = CalendarModel(cli: cli)
+        defer { model.stop() }
+        model.restore()
+        try await waitFor { model.updated != nil && model.tasks.updated != nil }
+        model.selectTab(.tasks)
+        XCTAssertFalse(model.tasks.needsAccess)
+        XCTAssertNil(model.tasks.error)
+        XCTAssertEqual(try String(contentsOf: cli.directory.appendingPathComponent("calls")), "status\n")
+    }
+
+    @MainActor
+    func testAmbiguousFailuresKeepCachedTasksAndRetryInBackground() async throws {
+        let cli = try stub(#"""
+        case "$1 $2" in
+          "auth status") echo '{"identity":"user","identities":{"user":{"tokenStatus":"needs_refresh"}}}'; exit ;;
+          "task +get-my-tasks")
+            if test -f recovered; then
+              echo '{"ok":true,"data":{"items":[],"has_more":false}}'
+              exit
+            fi
+            if test -f second; then
+              echo '{"error":{"type":"authentication","subtype":"token_expired"}}' >&2
+            else
+              echo '{"error":{"type":"config","subtype":"not_configured"}}' >&2
+            fi
+            exit 3 ;;
+          *) exit 1 ;;
+        esac
+        """#)
+        let model = TaskListModel(cli: cli)
+        let old = FeishuTask(guid: "a", summary: "待办", completed: false, dueAt: nil)
+        model.preview([old])
+        model.draft = "未提交"
+        for flag in ["second", "recovered"] {
+            model.refresh()
+            try await waitFor { !model.busy }
+            XCTAssertEqual(model.pending, [old])
+            XCTAssertFalse(model.needsAccess)
+            XCTAssertNil(model.error)
+            try Data().write(to: cli.directory.appendingPathComponent(flag))
+        }
+        model.refreshIfNeeded(after: 0)
+        try await waitFor { !model.busy }
+        XCTAssertTrue(model.pending.isEmpty)
+        XCTAssertEqual(model.draft, "未提交")
+    }
+
+    @MainActor
+    func testConfirmedAccessLossIsRecheckedAndCanRecover() async throws {
+        let cli = try stub(#"""
+        if test -f recovered; then
+          echo '{"ok":true,"data":{"items":[],"has_more":false}}'
+        elif test -f logged-in; then
+          echo '{"error":{"type":"authorization","subtype":"missing_scope","missing_scopes":["task:task:read"]}}' >&2
+          exit 3
+        else
+          echo '{"error":{"type":"authentication","subtype":"refresh_token_revoked"}}' >&2
+          exit 3
+        fi
+        """#)
+        let model = TaskListModel(cli: cli)
+        model.refresh()
+        try await waitFor { !model.busy }
+        XCTAssertEqual(model.accessRequired, .login)
+        model.refreshIfNeeded(after: 60)
+        XCTAssertFalse(model.busy)
+        try Data().write(to: cli.directory.appendingPathComponent("logged-in"))
+        model.refreshIfNeeded(after: 0)
+        try await waitFor { !model.busy }
+        XCTAssertEqual(model.accessRequired, .read)
+        try Data().write(to: cli.directory.appendingPathComponent("recovered"))
+        model.refreshIfNeeded(after: 0)
+        try await waitFor { !model.busy }
+        XCTAssertFalse(model.needsAccess)
+        XCTAssertNotNil(model.updated)
+    }
+
+    @MainActor
+    func testWriteFailureRollsBackWithoutReplayingOrHidingReadAccess() async throws {
+        let cli = try stub(#"""
+        case "$1 $2" in
+          "task +complete")
+            echo write >> calls
+            if test -f readonly; then
+              echo '{"error":{"type":"authorization","subtype":"missing_scope","missing_scopes":["task:task:write"]}}' >&2
+            else
+              echo '{"error":{"type":"authorization","subtype":"permission_denied"}}' >&2
+            fi
+            exit 3 ;;
+          "task +get-my-tasks") echo '{"ok":true,"data":{"items":[],"has_more":false}}' ;;
+          *) exit 1 ;;
+        esac
+        """#)
+        let model = TaskListModel(cli: cli)
+        let item = FeishuTask(guid: "a", summary: "任务", completed: false, dueAt: nil)
+        model.preview([item])
+        model.toggle(item)
+        try await waitFor { !model.busy }
+        XCTAssertFalse(model.needsAccess)
+        XCTAssertEqual(model.pending, [item])
+        try Data().write(to: cli.directory.appendingPathComponent("readonly"))
+        model.toggle(item)
+        try await waitFor { !model.busy }
+        XCTAssertEqual(model.pending, [item])
+        XCTAssertEqual(model.accessRequired, .write)
+        model.refresh()
+        try await waitFor { !model.busy }
+        XCTAssertTrue(model.pending.isEmpty)
+        XCTAssertEqual(model.accessRequired, .write)
+        XCTAssertEqual(try String(contentsOf: cli.directory.appendingPathComponent("calls")), "write\nwrite\n")
     }
 
     func testEmptyListAndUnconfirmedWrite() async throws {
